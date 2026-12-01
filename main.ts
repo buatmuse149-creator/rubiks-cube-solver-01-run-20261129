@@ -389,7 +389,7 @@ function buildPruningTable(size, moveTable, solvedIdx) {
 // Combined pruning table: BFS over a pair of coordinates, starting at
 // the pair's solved index (NOT 0 in general — e.g. the solved slice
 // index is 494, so slice*2187+twist is 494*2187 at solved).
-function buildCombinedPruning(size, solvedIdx, decode, encode, moveTables) {
+function buildCombinedPruning(size, solvedIdx, decode, encode, moveTables, nMoves = 18) {
   const dist = new Int8Array(size).fill(-1);
   dist[solvedIdx] = 0;
   const queue = new Int32Array(size);
@@ -399,7 +399,7 @@ function buildCombinedPruning(size, solvedIdx, decode, encode, moveTables) {
     const v = queue[head++];
     const d = dist[v];
     const parts = decode(v);
-    for (let m = 0; m < 18; m++) {
+    for (let m = 0; m < nMoves; m++) {
       const a = moveTables[0][parts[0]][m];
       const b = moveTables[1][parts[1]][m];
       const w = encode(a, b);
@@ -419,7 +419,6 @@ function getTables() {
   const twistMove = buildCoordMoveTable(2187, (v) => { const c = solvedCubie(); c.co = coFromTwist(v); return c; }, twistOf, [...Array(18).keys()]);
   const flipMove = buildCoordMoveTable(2048, (v) => { const c = solvedCubie(); c.eo = eoFromFlip(v); return c; }, flipOf, [...Array(18).keys()]);
   const sliceMove = buildCoordMoveTable(495, (v) => { const c = solvedCubie(); c.ep = epFromSlice(v); return c; }, sliceOf, [...Array(18).keys()]);
-  const cornerMove = buildCoordMoveTable(40320, (v) => { const c = solvedCubie(); c.cp = permFromIndex(v, 8); return c; }, cornerPermOf, [...Array(18).keys()]);
   // Phase-2 tables (moves = PHASE2_MOVES)
   const cornerMove2 = buildCoordMoveTable(40320, (v) => { const c = solvedCubie(); c.cp = permFromIndex(v, 8); return c; }, cornerPermOf, PHASE2_MOVES);
   const udMove2 = buildCoordMoveTable(40320, (v) => {
@@ -453,11 +452,25 @@ function getTables() {
     (s, f) => s * 2048 + f,
     [sliceMove, flipMove],
   );
+  // Combined phase-2 tables: corner x slice-perm and UD-edge x slice-perm.
+  // Each is much stronger than the separate maxima, at ~1M entries each.
+  const cornerSlicePrun = buildCombinedPruning(
+    40320 * 24, 0,
+    (v) => [Math.floor(v / 24), v % 24],
+    (a, b) => a * 24 + b,
+    [cornerMove2, slicePermMove2], 10,
+  );
+  const udSlicePrun = buildCombinedPruning(
+    40320 * 24, 0,
+    (v) => [Math.floor(v / 24), v % 24],
+    (a, b) => a * 24 + b,
+    [udMove2, slicePermMove2], 10,
+  );
   TABLES = {
-    solvedSlice, twistMove, flipMove, sliceMove, cornerMove,
+    solvedSlice, twistMove, flipMove, sliceMove,
     cornerMove2, udMove2, slicePermMove2,
     twistPrun, flipPrun, slicePrun, cornerPrun, udPrun, slicePermPrun,
-    sliceTwistPrun, sliceFlipPrun,
+    sliceTwistPrun, sliceFlipPrun, cornerSlicePrun, udSlicePrun,
   };
   return TABLES;
 }
@@ -547,24 +560,71 @@ function solveOrientation(cubie, tables, nodeBudgetPerDepth, maxDepthCap = 24) {
   return { moves: null, nodes: 0, found: false, aborted: false };
 }
 
+// ---------------------------------------------------------------------------
+// Whole-cube rotations: try the cube with a different phase-1 axis
+// (F/B via X, L/R via Z). The facelet string is rotated (positions
+// permuted + face letters renamed so the rotated cube reads correctly
+// in the solver's frame); solution moves map back through the inverse
+// rename. Verified against the kit's cube.mjs: rotated solutions,
+// mapped back, solve the original cube.
+// ---------------------------------------------------------------------------
+const FACE_NAMES = ["U", "R", "F", "D", "L", "B"];
+const ROT_X_PERM = [53,52,51,50,49,48,47,46,45,11,14,17,10,13,16,9,12,15,0,1,2,3,4,5,6,7,8,18,19,20,21,22,23,24,25,26,42,39,36,43,40,37,44,41,38,35,34,33,32,31,30,29,28,27];
+const ROT_Z_PERM = [11,14,17,10,13,16,9,12,15,29,32,35,28,31,34,27,30,33,20,23,26,19,22,25,18,21,24,38,41,44,37,40,43,36,39,42,2,5,8,1,4,7,0,3,6,51,48,45,52,49,46,53,50,47];
+const ROT_X_RENAME = { U: "F", F: "D", D: "B", B: "U", R: "R", L: "L" };
+const ROT_Z_RENAME = { U: "L", L: "D", D: "R", R: "U", F: "F", B: "B" };
+function rotateFacelet(s, which) {
+  const perm = which === "X" ? ROT_X_PERM : ROT_Z_PERM;
+  const rename = which === "X" ? ROT_X_RENAME : ROT_Z_RENAME;
+  const out = new Array(54);
+  for (let j = 0; j < 54; j++) out[j] = rename[s[perm[j]]];
+  return out.join("");
+}
+function unrotateMove(m, which) {
+  const rename = which === "X" ? ROT_X_RENAME : ROT_Z_RENAME;
+  const inv = {};
+  for (const k of Object.keys(rename)) inv[rename[k]] = k;
+  const face = MOVE_FACE[m];
+  const back = FACE_NAMES.indexOf(inv[FACE_NAMES[face]]);
+  return back * 3 + (m % 3);
+}
+
+// Solve with the 22-then-24 fallback, returning { moves, nodes, found }.
+function solveWithBudgets(cubie, tables, opts) {
+  let best = solveTwoPhaseBest(cubie, tables, 22, opts);
+  let totalNodes = best.nodes || 0;
+  if (!best.found) {
+    best = solveTwoPhaseBest(cubie, tables, 24, opts);
+    totalNodes += best.nodes || 0;
+    if (!best.found) return { moves: null, nodes: totalNodes, found: false };
+  }
+  return { moves: best.moves, nodes: totalNodes, found: true };
+}
+
 // Solve one cube with the best-total two-phase search.
 // Deterministic: node budgets only, no wall-clock, no randomness.
 function solveOne(faceletString, tables) {
   const cubie = faceletToCubie(faceletString);
   if (isSolved(cubie)) return { moves: [], nodes: 0 };
-  let best = solveTwoPhaseBest(cubie, tables, 22);
+  const identOpts = { leaves: 1000, nodeLimit: 4000000, p1Max: 13 };
+  const rotOpts = { leaves: 1000, nodeLimit: 4000000, p1Max: 13 };
+  let best = solveWithBudgets(cubie, tables, identOpts);
   let totalNodes = best.nodes || 0;
-  if (!best.found) {
-    // Fall back: allow up to depth 24.
-    best = solveTwoPhaseBest(cubie, tables, 24);
-    totalNodes += best.nodes || 0;
-    if (!best.found) return { moves: null, nodes: totalNodes };
+  let bestMoves = best.found ? best.moves : null;
+  // Rotated orientations: only worth the extra search when the identity
+  // result is not already short. Deterministic (move-count threshold).
+  if (!bestMoves || bestMoves.length > 19) {
+    for (const which of ["X", "Z"]) {
+      const rotCubie = faceletToCubie(rotateFacelet(faceletString, which));
+      const r = solveWithBudgets(rotCubie, tables, rotOpts);
+      totalNodes += r.nodes || 0;
+      if (r.found) {
+        const back = r.moves.map((m) => unrotateMove(m, which));
+        if (!bestMoves || back.length < bestMoves.length) bestMoves = back;
+      }
+    }
   }
-  let bestMoves = best.moves;
-  // Rotated orientations were tried in testing (1 Dec 2026): they gave
-  // no improvement on any of 5 test cubes but roughly tripled runtime,
-  // so they are deliberately not used — the identity orientation's
-  // best-total two-phase search is the solver.
+  if (!bestMoves) return { moves: null, nodes: totalNodes };
   return { moves: bestMoves, nodes: totalNodes };
 }
 
@@ -693,7 +753,8 @@ function phase1Heuristic(t, tw, fl, sl) {
   );
 }
 function phase2Heuristic(t, cp, ud, sp) {
-  return Math.max(t.cornerPrun[cp], t.udPrun[ud], t.slicePermPrun[sp]);
+  return Math.max(t.cornerPrun[cp], t.udPrun[ud], t.slicePermPrun[sp],
+    t.cornerSlicePrun[cp * 24 + sp], t.udSlicePrun[ud * 24 + sp]);
 }
 
 // Enumerate phase-1 solutions of exactly `target` moves. `onLeaf(path)`
@@ -806,14 +867,17 @@ function solveTwoPhase(cubie, tables, maxTotalDepth = 22) {
 // returning the first solution at the smallest p1 (which can be longer
 // in total than a solution with a larger p1 and much shorter p2).
 // ---------------------------------------------------------------------------
-function solveTwoPhaseBest(cubie, tables, maxTotalDepth = 22) {
+function solveTwoPhaseBest(cubie, tables, maxTotalDepth = 22, opts = {}) {
+  const maxLeaves = opts.leaves || 2500;
+  const nodeLimit = opts.nodeLimit || 8000000;
+  const p1Max = opts.p1Max || 13;
   let totalNodes = 0;
   let best = null;
   let bestLen = Infinity;
   const tw0 = twistOf(cubie), fl0 = flipOf(cubie), sl0 = sliceOf(cubie);
   const p1Min = phase1Heuristic(tables, tw0, fl0, sl0);
-  for (let p1 = p1Min; p1 <= 12 && p1 < bestLen; p1++) {
-    const res = enumeratePhase1(tables, tw0, fl0, sl0, p1, 100, 1000000, (p1Moves) => {
+  for (let p1 = p1Min; p1 <= p1Max && p1 < bestLen; p1++) {
+    const res = enumeratePhase1(tables, tw0, fl0, sl0, p1, maxLeaves, nodeLimit, (p1Moves) => {
       if (p1 >= bestLen) return true; // cannot improve
       let c = JSON.parse(JSON.stringify(cubie));
       for (const m of p1Moves) c = applyMoveCubie(c, m);
